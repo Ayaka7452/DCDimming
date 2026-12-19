@@ -71,6 +71,7 @@ public class XposedInit implements IXposedHookLoadPackage {
             return;
         }
         Log.i(TAG, "setBacklight hook target: " + backlightAdapter_setBacklight_hookTarget);
+        final Method setBacklightTarget = backlightAdapter_setBacklight_hookTarget;
 
         XposedHelpers.findAndHookConstructor(localDisplayDevice,
             localDisplayAdapter,     // [surrounding this]
@@ -115,7 +116,7 @@ public class XposedInit implements IXposedHookLoadPackage {
                                     staticInfo.isInternal
                             );
                             if (staticInfo.isInternal) {
-                                overrideService.backlightAdapter = new BacklightAdapterProxy(param.thisObject, backlightAdapter_setBacklight_hookTarget);
+                                overrideService.backlightAdapter = new BacklightAdapterProxy(param.thisObject, setBacklightTarget);
                             }
                         }
                     });
@@ -135,7 +136,7 @@ public class XposedInit implements IXposedHookLoadPackage {
                 // Lazy-bind the adapter proxy when the constructor hook was unavailable, so
                 // preference changes can still refresh brightness immediately.
                 if (overrideService.backlightAdapter == null) {
-                    overrideService.backlightAdapter = new BacklightAdapterProxy(param.thisObject, backlightAdapter_setBacklight_hookTarget);
+                    overrideService.backlightAdapter = new BacklightAdapterProxy(param.thisObject, setBacklightTarget);
                 }
                 overrideService.backlightAdapter.updateTailArgs(param.args);
 
