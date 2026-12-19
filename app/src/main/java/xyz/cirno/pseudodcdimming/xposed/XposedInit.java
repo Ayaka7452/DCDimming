@@ -9,6 +9,7 @@ import android.os.Parcelable;
 import android.os.ServiceManager;
 import android.util.Log;
 
+import java.lang.reflect.Method;
 import java.util.Locale;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -47,38 +48,29 @@ public class XposedInit implements IXposedHookLoadPackage {
 
         final var localDisplayAdapter = XposedHelpers.findClass( "com.android.server.display.LocalDisplayAdapter", classLoader);
 
-        final var backlightAdapter_setBacklight = XposedHelpers.findMethodExact(
-            backlightAdapter,
-            "setBacklight",
-            float.class,  // sdrBacklight
-            float.class,  // sdrNits
-            float.class,  // backlight
-            float.class   // nits
-        );
-        // Xiaomi HyperOS 2 compat
-        var backlightAdapter_setBacklight_hookTarget = backlightAdapter_setBacklight;
-        var miuiVersion = XposedHelpers.callStaticMethod(
-            XposedHelpers.findClass("android.os.SystemProperties", classLoader),
-            "get",
-            "ro.mi.os.version.name"
-        );
-        if("OS2.0".equals(miuiVersion)) {
-            try {
-                final var backlightAdapter_setBacklight_miui = XposedHelpers.findMethodExact(
-                    backlightAdapter,
-                    "setBacklight",
-                    float.class,  // sdrBacklight
-                    float.class,  // sdrNits
-                    float.class,  // backlight
-                    float.class,  // nits
-                    boolean.class     // galleryHdrBoost
-                );
-                Log.i(TAG, "HyperOS 2 detected, using dedicated hook target");
-                backlightAdapter_setBacklight_hookTarget = backlightAdapter_setBacklight_miui;
-            } catch (NoSuchMethodError e) {
-                Log.i(TAG, "HyperOS 2 detected, but the HyperOS-specific hook target couldn't be found; ignoring");
+        // setBacklight signature varies by vendor:
+        //   AOSP:          (float sdrBacklight, float sdrNits, float backlight, float nits)
+        //   HyperOS 2:     (float, float, float, float, boolean galleryHdrBoost)
+        //   Samsung OneUI: (float, float, float, float, int, int)
+        // Pick any setBacklight whose first 4 params are floats, preferring the one with the
+        // most parameters (vendor overloads are added rather than replacing the AOSP signature).
+        Method backlightAdapter_setBacklight_hookTarget = null;
+        for (Method m : backlightAdapter.getDeclaredMethods()) {
+            if (!"setBacklight".equals(m.getName())) continue;
+            Class<?>[] pt = m.getParameterTypes();
+            if (pt.length < 4
+                    || pt[0] != float.class || pt[1] != float.class
+                    || pt[2] != float.class || pt[3] != float.class) continue;
+            if (backlightAdapter_setBacklight_hookTarget == null
+                    || pt.length > backlightAdapter_setBacklight_hookTarget.getParameterTypes().length) {
+                backlightAdapter_setBacklight_hookTarget = m;
             }
         }
+        if (backlightAdapter_setBacklight_hookTarget == null) {
+            Log.e(TAG, "setBacklight not found on BacklightAdapter; aborting hook");
+            return;
+        }
+        Log.i(TAG, "setBacklight hook target: " + backlightAdapter_setBacklight_hookTarget);
 
         XposedHelpers.findAndHookConstructor(localDisplayDevice,
             localDisplayAdapter,     // [surrounding this]
@@ -101,36 +93,52 @@ public class XposedInit implements IXposedHookLoadPackage {
                 }
             }
         );
-        XposedHelpers.findAndHookConstructor(backlightAdapter,
-                IBinder.class,
-                boolean.class,
-                XposedHelpers.findClass("com.android.server.display.LocalDisplayAdapter$SurfaceControlProxy", classLoader),
-                new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                        if (param.hasThrowable()) {
-                            return;
+        // Some vendor builds (e.g. Samsung One UI 8) strip the BacklightAdapter
+        // constructor via R8, so this hook target may not exist. degrade gracefully.
+        try {
+            XposedHelpers.findAndHookConstructor(backlightAdapter,
+                    IBinder.class,
+                    boolean.class,
+                    XposedHelpers.findClass("com.android.server.display.LocalDisplayAdapter$SurfaceControlProxy", classLoader),
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                            if (param.hasThrowable()) {
+                                return;
+                            }
+                            final var token = (IBinder)param.args[0];
+                            final var staticInfo = SurfaceControlCompat.getStaticDisplayInfo(token);
+                            if (staticInfo == null) return;
+                            XposedHelpers.setAdditionalInstanceField(
+                                    param.thisObject,
+                                    ATTACHED_IS_INTERNAL,
+                                    staticInfo.isInternal
+                            );
+                            if (staticInfo.isInternal) {
+                                overrideService.backlightAdapter = new BacklightAdapterProxy(param.thisObject, backlightAdapter_setBacklight_hookTarget);
+                            }
                         }
-                        final var token = (IBinder)param.args[0];
-                        final var staticInfo = SurfaceControlCompat.getStaticDisplayInfo(token);
-                        if (staticInfo == null) return;
-                        XposedHelpers.setAdditionalInstanceField(
-                                param.thisObject,
-                                ATTACHED_IS_INTERNAL,
-                                staticInfo.isInternal
-                        );
-                        if (staticInfo.isInternal) {
-                            overrideService.backlightAdapter = new BacklightAdapterProxy(param.thisObject, backlightAdapter_setBacklight);
-                        }
-                    }
-                });
+                    });
+        } catch (Throwable t) {
+            Log.i(TAG, "BacklightAdapter constructor hook unavailable, relying on setBacklight fallback", t);
+        }
 
         XposedBridge.hookMethod(backlightAdapter_setBacklight_hookTarget, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                // void setBacklight(float sdrBacklight, float sdrNits, float backlight, float nits)
+                // void setBacklight(float sdrBacklight, float sdrNits, float backlight, float nits, [vendor args...])
                 final var isInternal = XposedHelpers.getAdditionalInstanceField(param.thisObject, ATTACHED_IS_INTERNAL);
-                if (isInternal == null || !((boolean)isInternal)) return;
+                // No constructor hook -> no collected flag. Fall back to treating this adapter as
+                // internal. On phones the primary backlight adapter is the built-in display.
+                if (isInternal != null && !((boolean)isInternal)) return;
+
+                // Lazy-bind the adapter proxy when the constructor hook was unavailable, so
+                // preference changes can still refresh brightness immediately.
+                if (overrideService.backlightAdapter == null) {
+                    overrideService.backlightAdapter = new BacklightAdapterProxy(param.thisObject, backlightAdapter_setBacklight_hookTarget);
+                }
+                overrideService.backlightAdapter.updateTailArgs(param.args);
+
                 final var requestSdrBacklight = (float)param.args[0];
                 final var requestSdrNits = (float)param.args[1];
                 final var requestBacklight = (float)param.args[2];
