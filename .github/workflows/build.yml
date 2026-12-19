@@ -18,11 +18,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install SDK 33
-        run: sdkmanager "platforms;android-33" "build-tools;33.0.2" || true
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager "platforms;android-33" "build-tools;33.0.2" || true
 
       - name: Fix gradlew permissions
         run: chmod +x gradlew
